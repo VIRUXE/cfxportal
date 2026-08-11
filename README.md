@@ -72,7 +72,10 @@ Supported values: `chrome`, `edge`, `brave`, `firefox`, `opera`, `vivaldi`, `chr
 
 Some setups (locked cookie databases, unusual profiles, etc.) can prevent
 reading the cookie straight out of the browser — and headless Linux boxes
-have no browser to read from at all. As a fallback:
+have no browser to read from at all. In particular, **Chrome 127+ on Windows
+encrypts cookies with app-bound encryption**, which the extractor can only
+decrypt when run elevated (as admin) — without that you'll see a
+`decrypt_encrypted_value failed` error. As a fallback:
 
 1. Open <https://portal.cfx.re> and log in.
 2. Open DevTools (F12) → **Network** tab, reload the page.
