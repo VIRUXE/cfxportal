@@ -66,6 +66,20 @@ enum Commands {
         #[arg(long, default_value = "./cfx-assets")]
         out: PathBuf,
     },
+    /// Transfer a granted asset to another portal user (or cancel a pending transfer).
+    /// This is the only command that modifies anything on the portal.
+    Transfer {
+        /// Grant ID or (partial, case-insensitive, unambiguous) asset name.
+        asset: String,
+        /// Recipient cfx.re username. Required unless --cancel is given.
+        user: Option<String>,
+        /// Cancel this asset's pending (not yet completed) transfer instead.
+        #[arg(long)]
+        cancel: bool,
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Download every granted asset -- a full local backup.
     DownloadAll {
         /// Directory to save downloaded files into.
@@ -118,6 +132,9 @@ fn main() -> ExitCode {
         Commands::List { search } => cmd_list(&client, &search),
         Commands::Created { search } => cmd_created(&client, &search),
         Commands::Download { query, out } => cmd_download(&client, &query, &out),
+        Commands::Transfer { asset, user, cancel, yes } => {
+            cmd_transfer(&client, &asset, user.as_deref(), cancel, yes)
+        }
         Commands::DownloadAll { out, no_skip_disabled } => {
             cmd_download_all(&client, &out, !no_skip_disabled)
         }
@@ -185,6 +202,92 @@ fn cmd_created(client: &reqwest::blocking::Client, search: &str) -> ExitCode {
     println!("{table}");
     println!("{} asset(s)", items.len());
     ExitCode::SUCCESS
+}
+
+fn confirm(prompt: &str) -> bool {
+    use std::io::Write;
+    print!("{prompt} [y/N] ");
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+fn cmd_transfer(
+    client: &reqwest::blocking::Client,
+    asset: &str,
+    user: Option<&str>,
+    cancel: bool,
+    yes: bool,
+) -> ExitCode {
+    match (cancel, user) {
+        (true, Some(_)) => return die("--cancel takes no recipient; drop the user argument."),
+        (false, None) => return die("Missing recipient: cfxportal transfer <asset> <user>"),
+        _ => {}
+    }
+
+    let grants = match api::list_granted_assets(client, "") {
+        Ok(g) => g,
+        Err(e) => return die(&e),
+    };
+    let grant = match api::resolve_unique_grant(&grants, asset) {
+        Ok(g) => g,
+        Err(e) => return die(&e),
+    };
+
+    if cancel {
+        let Some(transfer) = &grant.grant_transfer else {
+            return die(&format!("'{}' has no pending transfer to cancel.", grant.asset.name));
+        };
+        let prompt = format!(
+            "Cancel the pending transfer of '{}' to '{}'?",
+            grant.asset.name, transfer.to_username
+        );
+        if !yes && !confirm(&prompt) {
+            println!("Aborted.");
+            return ExitCode::SUCCESS;
+        }
+        return match api::cancel_transfer(client, transfer.id) {
+            Ok(()) => {
+                println!("Transfer of '{}' cancelled.", grant.asset.name);
+                ExitCode::SUCCESS
+            }
+            Err(e) => die(&e),
+        };
+    }
+
+    let user = user.unwrap();
+    if !grant.transferable {
+        return die(&format!("'{}' is not transferable.", grant.asset.name));
+    }
+    if let Some(transfer) = &grant.grant_transfer {
+        return die(&format!(
+            "'{}' already has a pending transfer to '{}'. Cancel it first with --cancel.",
+            grant.asset.name, transfer.to_username
+        ));
+    }
+    let prompt = format!(
+        "Transfer '{}' (grant {}) to '{user}'? Once completed, transfers are irreversible.",
+        grant.asset.name, grant.grant_id
+    );
+    if !yes && !confirm(&prompt) {
+        println!("Aborted.");
+        return ExitCode::SUCCESS;
+    }
+    match api::transfer_grant(client, grant.grant_id, user) {
+        Ok(()) => {
+            println!(
+                "Transfer of '{}' to '{user}' initiated. The portal has emailed YOU a \
+confirmation link -- the transfer only proceeds once you click it. Until then it stays \
+pending; cancel any time with: cfxportal transfer \"{}\" --cancel",
+                grant.asset.name, grant.asset.name
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => die(&e),
+    }
 }
 
 fn download_grant(client: &reqwest::blocking::Client, grant: &api::Grant, out_dir: &std::path::Path) {

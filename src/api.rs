@@ -177,6 +177,38 @@ pub fn list_created_assets(client: &Client, search: &str) -> Result<Vec<serde_js
     Ok(all)
 }
 
+/// Resolve a user-supplied query (grant ID, or partial case-insensitive
+/// asset name) to exactly one grant. Ambiguity is an error -- callers that
+/// mutate portal state must never act on "several matches".
+pub fn resolve_unique_grant<'a>(grants: &'a [Grant], query: &str) -> Result<&'a Grant, String> {
+    if let Ok(id) = query.parse::<i64>()
+        && let Some(g) = grants.iter().find(|g| g.grant_id == id) {
+            return Ok(g);
+        }
+
+    let q = query.to_lowercase();
+    let matches: Vec<&Grant> = grants
+        .iter()
+        .filter(|g| g.asset.name.to_lowercase().contains(&q))
+        .collect();
+
+    match matches.as_slice() {
+        [] => Err(format!("No granted asset matches '{query}'.")),
+        [one] => Ok(one),
+        many => {
+            let list = many
+                .iter()
+                .map(|g| format!("  - {} (grant {})", g.asset.name, g.grant_id))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Err(format!(
+                "'{query}' matches {} assets -- be more specific, or use the grant ID:\n{list}",
+                many.len()
+            ))
+        }
+    }
+}
+
 /// Read a 4xx/5xx response's body and pull out the portal's human-readable
 /// message ("error" or "message" JSON field), falling back to the raw body.
 fn portal_error(resp: reqwest::blocking::Response) -> String {
@@ -316,6 +348,50 @@ mod tests {
     fn primary_version_none_when_no_versions() {
         let grant = sample_grant(vec![]);
         assert!(grant.primary_version().is_none());
+    }
+
+    fn named_grant(id: i64, name: &str, transferable: bool) -> Grant {
+        Grant {
+            grant_id: id,
+            transferable,
+            updated_since_last_download: false,
+            grant_transfer: None,
+            asset: Asset {
+                id,
+                author: "A".to_string(),
+                name: name.to_string(),
+                state: "active".to_string(),
+                is_disabled: false,
+                versions: vec![],
+            },
+            received_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_unique_grant_by_id() {
+        let grants = vec![named_grant(10, "Alpha", true), named_grant(20, "Beta", true)];
+        assert_eq!(resolve_unique_grant(&grants, "20").unwrap().grant_id, 20);
+    }
+
+    #[test]
+    fn resolve_unique_grant_by_unique_name_case_insensitive() {
+        let grants = vec![named_grant(10, "Alpha Pack", true), named_grant(20, "Beta", true)];
+        assert_eq!(resolve_unique_grant(&grants, "alpha").unwrap().grant_id, 10);
+    }
+
+    #[test]
+    fn resolve_unique_grant_refuses_ambiguous_name() {
+        let grants = vec![named_grant(10, "Police Car", true), named_grant(20, "Police Bike", true)];
+        let err = resolve_unique_grant(&grants, "police").expect_err("ambiguous must be refused");
+        assert!(err.contains("Police Car") && err.contains("Police Bike"), "got: {err}");
+    }
+
+    #[test]
+    fn resolve_unique_grant_no_match() {
+        let grants = vec![named_grant(10, "Alpha", true)];
+        assert!(resolve_unique_grant(&grants, "zeta").is_err());
     }
 
     #[test]
