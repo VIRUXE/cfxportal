@@ -49,14 +49,28 @@ pub struct Asset {
     pub versions: Vec<AssetVersion>,
 }
 
+/// Present on a Grant while a transfer of it is pending (initiated but not
+/// yet confirmed/accepted); absent otherwise. `id` is the transfer's own ID
+/// -- that's what the cancel endpoint takes, NOT the grant_id.
+#[derive(Deserialize, Debug, Clone)]
+pub struct GrantTransfer {
+    pub id: i64,
+    #[serde(default)]
+    #[allow(dead_code)] // false until the sender clicks the portal's confirmation email
+    pub is_confirmed: bool,
+    #[serde(default)]
+    pub to_username: String,
+}
+
 #[derive(Deserialize, Debug, Clone)]
 pub struct Grant {
     pub grant_id: i64,
     #[serde(default)]
-    #[allow(dead_code)] // reserved for a future `--transferable-only` filter
     pub transferable: bool,
     #[serde(default)]
     pub updated_since_last_download: bool,
+    #[serde(default)]
+    pub grant_transfer: Option<GrantTransfer>,
     pub asset: Asset,
     #[serde(default)]
     pub received_at: String,
@@ -163,6 +177,58 @@ pub fn list_created_assets(client: &Client, search: &str) -> Result<Vec<serde_js
     Ok(all)
 }
 
+/// Read a 4xx/5xx response's body and pull out the portal's human-readable
+/// message ("error" or "message" JSON field), falling back to the raw body.
+fn portal_error(resp: reqwest::blocking::Response) -> String {
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    let msg = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("message"))
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or(body);
+    if msg.trim().is_empty() {
+        format!("Portal returned {status}")
+    } else {
+        format!("Portal returned {status}: {msg}")
+    }
+}
+
+/// Initiate transferring a granted asset to another portal user (by cfx.re
+/// username, matched case-insensitively by the portal). On success the
+/// portal emails the *sender* a confirmation link; the transfer only
+/// proceeds once that link is clicked, and stays cancellable until then.
+/// Captured: POST /v1/asset-grants/{grant_id}/transfer {"username": "..."}
+pub fn transfer_grant(client: &Client, grant_id: i64, username: &str) -> Result<(), String> {
+    let resp = client
+        .post(format!("{}/asset-grants/{grant_id}/transfer", api_base()))
+        .json(&serde_json::json!({ "username": username }))
+        .send()
+        .map_err(|e| format!("Request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(portal_error(resp));
+    }
+    Ok(())
+}
+
+/// Cancel a pending transfer. Takes the transfer's own ID (from
+/// Grant::grant_transfer), not the grant ID.
+/// Captured: POST /v1/asset-grant-transfers/{transfer_id}/cancel
+pub fn cancel_transfer(client: &Client, transfer_id: i64) -> Result<(), String> {
+    let resp = client
+        .post(format!("{}/asset-grant-transfers/{transfer_id}/cancel", api_base()))
+        .send()
+        .map_err(|e| format!("Request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(portal_error(resp));
+    }
+    Ok(())
+}
+
 /// Ask the portal for a one-time signed download URL for a specific asset build.
 pub fn get_download_url(
     client: &Client,
@@ -215,6 +281,7 @@ mod tests {
             grant_id: 1,
             transferable: true,
             updated_since_last_download: false,
+            grant_transfer: None,
             asset: Asset {
                 id: 99,
                 author: "Someone".to_string(),

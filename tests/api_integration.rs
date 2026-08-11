@@ -106,6 +106,95 @@ fn get_download_url_parses_response_and_retries_on_405() {
 }
 
 #[test]
+fn transfer_grant_posts_username_and_succeeds() {
+    let _guard = env_lock().lock().unwrap();
+
+    // Captured: POST /asset-grants/{grant_id}/transfer {"username": "..."} -> 200 {}
+    let server = common::start_mock_server_full(Arc::new(|req: &common::CapturedRequest| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/asset-grants/27473416/transfer");
+        let body: Value = serde_json::from_str(&req.body).expect("body should be JSON");
+        assert_eq!(body["username"], "patexpt");
+        (
+            200,
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            b"{}".to_vec(),
+        )
+    }));
+
+    unsafe { std::env::set_var("CFXPM_API_BASE", &server.base_url); }
+    let result = api::transfer_grant(&Client::new(), 27473416, "patexpt");
+    unsafe { std::env::remove_var("CFXPM_API_BASE"); }
+
+    result.expect("transfer should succeed");
+}
+
+#[test]
+fn transfer_grant_surfaces_error_body() {
+    let _guard = env_lock().lock().unwrap();
+
+    // Captured error shape: {"error": "No account found with username '...'. ..."}
+    let server = common::start_mock_server_full(Arc::new(|_req: &common::CapturedRequest| {
+        let body = serde_json::json!({ "error": "No account found with username 'nobody'. Please check and try again." });
+        (
+            404,
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            serde_json::to_vec(&body).unwrap(),
+        )
+    }));
+
+    unsafe { std::env::set_var("CFXPM_API_BASE", &server.base_url); }
+    let result = api::transfer_grant(&Client::new(), 1, "nobody");
+    unsafe { std::env::remove_var("CFXPM_API_BASE"); }
+
+    let err = result.expect_err("404 should be an error");
+    assert!(err.contains("No account found with username"), "got: {err}");
+}
+
+#[test]
+fn cancel_transfer_posts_to_cancel_endpoint() {
+    let _guard = env_lock().lock().unwrap();
+
+    // Captured: POST /asset-grant-transfers/{transfer_id}/cancel -> 200 {}
+    let server = common::start_mock_server_full(Arc::new(|req: &common::CapturedRequest| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/asset-grant-transfers/2991955/cancel");
+        (
+            200,
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            b"{}".to_vec(),
+        )
+    }));
+
+    unsafe { std::env::set_var("CFXPM_API_BASE", &server.base_url); }
+    let result = api::cancel_transfer(&Client::new(), 2991955);
+    unsafe { std::env::remove_var("CFXPM_API_BASE"); }
+
+    result.expect("cancel should succeed");
+}
+
+#[test]
+fn cancel_transfer_surfaces_error_body() {
+    let _guard = env_lock().lock().unwrap();
+
+    let server = common::start_mock_server_full(Arc::new(|_req: &common::CapturedRequest| {
+        let body = serde_json::json!({ "error": "grant transfer not found" });
+        (
+            404,
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            serde_json::to_vec(&body).unwrap(),
+        )
+    }));
+
+    unsafe { std::env::set_var("CFXPM_API_BASE", &server.base_url); }
+    let result = api::cancel_transfer(&Client::new(), 1);
+    unsafe { std::env::remove_var("CFXPM_API_BASE"); }
+
+    let err = result.expect_err("404 should be an error");
+    assert!(err.contains("grant transfer not found"), "got: {err}");
+}
+
+#[test]
 fn get_download_url_surfaces_403_as_friendly_error() {
     let _guard = env_lock().lock().unwrap();
 
