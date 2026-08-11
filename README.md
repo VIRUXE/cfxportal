@@ -49,6 +49,13 @@ cfxportal download-all
 
 # ...to somewhere else
 cfxportal download-all --out "D:\CfxBackups"
+
+# Transfer a granted asset to another user (you'll get a confirmation
+# email from the portal -- the transfer proceeds once you click its link)
+cfxportal transfer "vespucci" SomeUsername
+
+# Changed your mind? Cancel while it's still pending
+cfxportal transfer "vespucci" --cancel
 ```
 
 Every command accepts `--browser` if you're logged in somewhere other than
@@ -101,5 +108,5 @@ headless server. Instead:
 - **Downloads land as whatever filename the portal gives back** (falls back to `<asset name>.zip` if none is provided), inside the `--out` directory (default `./cfx-assets`).
 - Assets with multiple game targets (e.g. GTA5 and RDR3 builds of the same asset) download one file per game, suffixed accordingly.
 - `download-all` skips assets the creator has disabled by default (they can't be downloaded anyway) — pass `--no-skip-disabled` to attempt them too.
-- This tool only ever *reads* your assets and downloads files you already own — it doesn't transfer, delete, or modify anything on the portal.
+- Apart from `transfer`, this tool only ever *reads* your assets and downloads files you already own. `transfer` is the single command that changes anything on the portal — it always asks for confirmation first (skip with `--yes`), and a pending transfer can be cancelled with `--cancel` right up until it completes. Completed transfers are irreversible.
 
