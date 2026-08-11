@@ -1,0 +1,165 @@
+//! Authentication helpers.
+//!
+//! The Cfx Portal (portal.cfx.re) has no public API keys - the website
+//! itself authenticates purely via a browser session cookie set when you
+//! log in with your Cfx/Rockstar account. This module gets that same
+//! session either by lifting the cookie straight out of an installed,
+//! logged-in browser (recommended, and fully automatic on both Windows
+//! and Linux), or from a value pasted in manually as a fallback.
+
+use reqwest::blocking::Client;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, USER_AGENT};
+use serde::Deserialize;
+
+const ME_URL: &str = "https://portal-api.cfx.re/v1/me";
+
+// Cookies for the portal are set on the cfx.re domain (portal.cfx.re is a
+// subdomain of it), so we ask for anything under cfx.re.
+const COOKIE_DOMAIN: &str = "cfx.re";
+
+pub const SUPPORTED_BROWSERS: &[&str] = &[
+    "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "chromium", "librewolf",
+];
+
+#[derive(Deserialize, Debug, Clone)]
+#[allow(dead_code)] // id kept for API completeness
+pub struct Me {
+    pub id: i64,
+    pub username: String,
+    pub email: String,
+}
+
+fn extract_cookie_header(browser: &str) -> Result<String, String> {
+    let domains = Some(vec![COOKIE_DOMAIN.to_string()]);
+    let browser_lower = browser.to_lowercase();
+
+    let cookies = match browser_lower.as_str() {
+        "chrome" => rookie::chrome(domains),
+        "edge" => rookie::edge(domains),
+        "brave" => rookie::brave(domains),
+        "firefox" => rookie::firefox(domains),
+        "opera" => rookie::opera(domains),
+        "vivaldi" => rookie::vivaldi(domains),
+        "chromium" => rookie::chromium(domains),
+        "librewolf" => rookie::librewolf(domains),
+        other => {
+            return Err(format!(
+                "Unsupported --browser '{other}'. Choose one of: {}",
+                SUPPORTED_BROWSERS.join(", ")
+            ))
+        }
+    }
+    .map_err(|e| {
+        format!(
+            "Could not read the Cfx Portal session cookie from {browser}: {e}\n\n\
+This usually means either:\n\
+  - you're not logged in to https://portal.cfx.re in that browser, or\n\
+  - the browser's cookie database is locked (fully close the browser and try again), or\n\
+  - you use a different browser -- pass --browser edge / --browser firefox / etc.\n\n\
+As a fallback, open portal.cfx.re, open devtools > Network, reload, click any \
+portal-api.cfx.re request, copy the 'Cookie' request header, and pass it with \
+--cookie \"<paste here>\"."
+        )
+    })?;
+
+    // Only keep cookies that actually apply to the portal, in case the browser
+    // has other cfx.re subdomain cookies (e.g. forum.cfx.re) that aren't needed.
+    let relevant: Vec<_> = cookies
+        .iter()
+        .filter(|c| c.domain.contains("cfx.re"))
+        .collect();
+
+    if relevant.is_empty() {
+        return Err(format!(
+            "No cfx.re cookies found in {browser}. Log in to https://portal.cfx.re in that \
+browser first, or use --cookie to paste one manually."
+        ));
+    }
+
+    Ok(relevant
+        .iter()
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect::<Vec<_>>()
+        .join("; "))
+}
+
+/// Parse a cookie header out of a file, which is either:
+///   - a raw 'Cookie' header value ("name=value; name2=value2"), or
+///   - a Netscape-format cookies.txt (as produced by browser export extensions),
+///     in which case only cfx.re-domain cookies are kept.
+///
+/// This is meant for headless setups (e.g. a Linux server with no browser
+/// installed) where cookie auto-extraction isn't possible: export
+/// cookies.txt from a logged-in browser elsewhere, copy it over, and point
+/// --cookie-file at it.
+pub fn read_cookie_file(path: &std::path::Path) -> Result<String, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Could not read cookie file '{}': {e}", path.display()))?;
+
+    let netscape_cookies: Vec<String> = content
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let fields: Vec<&str> = l.split('\t').collect();
+            let (domain, name, value) = (fields.first()?, fields.get(5)?, fields.get(6)?);
+            domain.contains("cfx.re").then(|| format!("{name}={value}"))
+        })
+        .collect();
+
+    if !netscape_cookies.is_empty() {
+        return Ok(netscape_cookies.join("; "));
+    }
+
+    let raw = content.trim();
+    if raw.is_empty() {
+        return Err(format!("Cookie file '{}' is empty.", path.display()));
+    }
+    Ok(raw.to_string())
+}
+
+/// Build an authenticated blocking HTTP client for portal-api.cfx.re.
+pub fn build_client(browser: &str, manual_cookie: Option<String>) -> Result<Client, String> {
+    let cookie_header = match manual_cookie {
+        Some(c) => c,
+        None => extract_cookie_header(browser)?,
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        COOKIE,
+        HeaderValue::from_str(&cookie_header).map_err(|e| format!("Invalid cookie value: {e}"))?,
+    );
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_static("cfx-portal-asset-manager-rs/0.1 (+local tool)"),
+    );
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+    Client::builder()
+        .default_headers(headers)
+        .build()
+        .map_err(|e| format!("Could not build HTTP client: {e}"))
+}
+
+/// Fetch the logged-in user's profile, raising a friendly error if not authenticated.
+pub fn whoami(client: &Client) -> Result<Me, String> {
+    let resp = client
+        .get(ME_URL)
+        .send()
+        .map_err(|e| format!("Request to {ME_URL} failed: {e}"))?;
+
+    let status = resp.status();
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return Err(format!(
+            "Not logged in ({status} from {ME_URL}). Log in to https://portal.cfx.re in your \
+browser and try again, or check that --browser points at the browser you're actually \
+logged in with."
+        ));
+    }
+    let resp = resp
+        .error_for_status()
+        .map_err(|e| format!("Unexpected response from {ME_URL}: {e}"))?;
+
+    resp.json::<Me>()
+        .map_err(|e| format!("Could not parse response from {ME_URL}: {e}"))
+}

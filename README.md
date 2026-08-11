@@ -1,0 +1,105 @@
+# Cfx Portal Asset Manager (Rust)
+
+A small local command-line tool for managing your assets on
+[portal.cfx.re](https://portal.cfx.re) (the FiveM/RedM asset store) —
+whatever you can do to your assets from the site itself, this covers,
+without clicking through the website by hand. Useful for when your
+resources need to be managed programmatically instead of doing it all
+by hand each time. Builds and runs natively on **both Windows and
+Linux**.
+
+The Cfx Portal has no public API or API keys. Its website talks to
+`portal-api.cfx.re` using nothing but your logged-in browser session
+cookie, so that's what this tool uses too: it reads the cookie straight
+out of an installed, logged-in browser (Chrome by default, on either OS)
+and reuses it. Nothing is sent anywhere except to `portal.cfx.re` /
+`portal-api.cfx.re` and the (Rockstar-hosted) file URLs it gives back.
+
+> The API endpoints this tool talks to are **undocumented** — they were
+> found by inspecting the network requests the portal website itself
+> makes. They could change at any time without notice; if something
+> stops working, that's the first thing to suspect.
+
+## Setup
+
+1. Download the binary for your OS from the [latest release](https://github.com/VIRUXE/cfxportal/releases/latest).
+2. Log in to <https://portal.cfx.re> in Chrome (or another supported browser — see below).
+
+## Usage
+
+```bash
+# Who am I logged in as?
+cfxportal whoami
+
+# List every asset that's been granted to you
+cfxportal list
+
+# Filter the list by name
+cfxportal list --search "police"
+
+# List assets you've created/published yourself
+cfxportal created
+
+# Download one asset (by grant ID, or partial/case-insensitive name match)
+cfxportal download "vespucci"
+cfxportal download 27473416
+
+# Back up EVERY granted asset to ./cfx-assets
+cfxportal download-all
+
+# ...to somewhere else
+cfxportal download-all --out "D:\CfxBackups"
+```
+
+Every command accepts `--browser` if you're logged in somewhere other than
+Chrome:
+
+```bash
+cfxportal --browser edge list
+cfxportal --browser firefox download-all
+```
+
+Supported values: `chrome`, `edge`, `brave`, `firefox`, `opera`, `vivaldi`, `chromium`, `librewolf`.
+
+### If automatic cookie extraction doesn't work
+
+Some setups (locked cookie databases, unusual profiles, etc.) can prevent
+reading the cookie straight out of the browser — and headless Linux boxes
+have no browser to read from at all. As a fallback:
+
+1. Open <https://portal.cfx.re> and log in.
+2. Open DevTools (F12) → **Network** tab, reload the page.
+3. Click any request to `portal-api.cfx.re`, find the **Cookie** request header, and copy its full value.
+4. Run any command with `--cookie`:
+
+   ```bash
+   cfxportal --cookie "cfx_session=...; other=..." list
+   ```
+
+### Persistent / headless setups
+
+Passing `--cookie` by hand every run gets old fast, especially on a
+headless server. Instead:
+
+- Set the `CFXPORTAL_COOKIE` env var once, and every command picks it up
+  automatically — no flag needed.
+- Or point `--cookie-file` (or the `CFXPORTAL_COOKIE_FILE` env var) at a
+  file containing either a raw `Cookie` header, or a Netscape-format
+  `cookies.txt` export (e.g. from a "cookies.txt" browser extension) —
+  export it from a logged-in browser elsewhere, copy it over, done.
+
+  ```bash
+  cfxportal --cookie-file ./cookies.txt list
+  ```
+
+- Or simplest of all: just drop a `cookies.txt` next to wherever you run
+  `cfxportal` from. If one's found in the current directory and no other
+  cookie source was given, it's used automatically.
+
+## Notes
+
+- **Downloads land as whatever filename the portal gives back** (falls back to `<asset name>.zip` if none is provided), inside the `--out` directory (default `./cfx-assets`).
+- Assets with multiple game targets (e.g. GTA5 and RDR3 builds of the same asset) download one file per game, suffixed accordingly.
+- `download-all` skips assets the creator has disabled by default (they can't be downloaded anyway) — pass `--no-skip-disabled` to attempt them too.
+- This tool only ever *reads* your assets and downloads files you already own — it doesn't transfer, delete, or modify anything on the portal.
+
