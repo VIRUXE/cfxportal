@@ -19,15 +19,14 @@
 
 ---
 
-## ⚠ Endpoint shapes pending Task 1
+## Captured endpoint shapes (Task 1 — done)
 
-Tasks 3–4 are written against a **hypothesized** endpoint shape (marked `HYPOTHESIS` inline):
+Full details in `docs/superpowers/specs/2026-08-11-asset-transfer-endpoints.md`. Summary:
 
-- Initiate: `POST /v1/me/asset-grants/{grant_id}/transfer` with JSON body `{"recipient": "<username>"}` → 200/204.
-- Cancel: `DELETE /v1/me/asset-grants/{grant_id}/transfer` → 200/204.
-- Possible recipient lookup: `GET /v1/users?search=<name>` or similar.
-
-**Task 1's final step rewrites this section and every `HYPOTHESIS` marker in Tasks 3–4 with the real captured shapes.** Do not execute Tasks 3–5 while any `HYPOTHESIS` marker remains. In particular: if the captured initiate request takes a numeric user ID instead of a username, Task 1 must also add a `resolve_recipient(client, username) -> Result<i64, String>` function (mirroring the captured lookup call, with its own mock-server test) into Task 3's scope.
+- Initiate: `POST /v1/asset-grants/{grant_id}/transfer` (NOT under `/me/`) with JSON body `{"username": "<cfx.re username>"}` → 200 `{}`. Unknown recipient → 404 `{"error":"No account found with username '<name>'. Please check and try again."}`. There is no recipient-lookup endpoint; validation happens on this call. Side effect: the portal emails the SENDER a confirmation link — the transfer proceeds only after that link is clicked, and CLI output must say so.
+- Pending detection: the grant's entry in `GET /v1/me/asset-grants` gains `"grant_transfer": {"id": <transfer_id>, "is_confirmed": bool, "to_user_id": i64, "to_username": "..."}` while a transfer is pending; absent otherwise.
+- Cancel: `POST /v1/asset-grant-transfers/{transfer_id}/cancel` → 200 `{}`, taking the TRANSFER id from `grant_transfer.id`, not the grant id. Wrong/stale id → 404 `{"error":"grant transfer not found"}`.
+- Error shape: 4xx bodies are `{"error": "<message>"}`.
 
 ---
 
@@ -203,22 +202,26 @@ git commit -m "test: mock server exposes method and body to responders"
 
 **Interfaces:**
 - Consumes: `api_base()`, `CapturedRequest`/`start_mock_server_full` from Task 2.
-- Produces: `pub fn transfer_grant(client: &Client, grant_id: i64, recipient: &str) -> Result<(), String>`, `pub fn cancel_transfer(client: &Client, grant_id: i64) -> Result<(), String>`. Both surface the portal's JSON error body (`message` or `error` field, else raw body) on 4xx.
+- Produces: `pub struct GrantTransfer { pub id: i64, pub is_confirmed: bool, pub to_username: String }` plus `pub grant_transfer: Option<GrantTransfer>` on `Grant`; `pub fn transfer_grant(client: &Client, grant_id: i64, username: &str) -> Result<(), String>`; `pub fn cancel_transfer(client: &Client, transfer_id: i64) -> Result<(), String>` (transfer id from `grant_transfer.id`, not grant id). Both surface the portal's JSON error body (`error` or `message` field, else raw body) on 4xx.
 
 - [ ] **Step 1: Write failing integration tests in `tests/api_integration.rs`**
 
 ```rust
 #[test]
-fn transfer_grant_posts_recipient_and_succeeds() {
+fn transfer_grant_posts_username_and_succeeds() {
     let _guard = env_lock().lock().unwrap();
 
-    // HYPOTHESIS: POST /me/asset-grants/{id}/transfer {"recipient": "..."}
+    // Captured: POST /asset-grants/{grant_id}/transfer {"username": "..."} -> 200 {}
     let server = common::start_mock_server_full(Arc::new(|req: &common::CapturedRequest| {
         assert_eq!(req.method, "POST");
-        assert_eq!(req.path, "/me/asset-grants/27473416/transfer");
+        assert_eq!(req.path, "/asset-grants/27473416/transfer");
         let body: Value = serde_json::from_str(&req.body).expect("body should be JSON");
-        assert_eq!(body["recipient"], "patexpt");
-        (204, vec![], Vec::new())
+        assert_eq!(body["username"], "patexpt");
+        (
+            200,
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            b"{}".to_vec(),
+        )
     }));
 
     unsafe { std::env::set_var("CFXPM_API_BASE", &server.base_url); }
@@ -229,13 +232,14 @@ fn transfer_grant_posts_recipient_and_succeeds() {
 }
 
 #[test]
-fn transfer_grant_surfaces_error_body_message() {
+fn transfer_grant_surfaces_error_body() {
     let _guard = env_lock().lock().unwrap();
 
+    // Captured error shape: {"error": "No account found with username '...'. ..."}
     let server = common::start_mock_server_full(Arc::new(|_req: &common::CapturedRequest| {
-        let body = serde_json::json!({ "message": "recipient not found" });
+        let body = serde_json::json!({ "error": "No account found with username 'nobody'. Please check and try again." });
         (
-            400,
+            404,
             vec![("Content-Type".to_string(), "application/json".to_string())],
             serde_json::to_vec(&body).unwrap(),
         )
@@ -245,34 +249,38 @@ fn transfer_grant_surfaces_error_body_message() {
     let result = api::transfer_grant(&Client::new(), 1, "nobody");
     unsafe { std::env::remove_var("CFXPM_API_BASE"); }
 
-    let err = result.expect_err("400 should be an error");
-    assert!(err.contains("recipient not found"), "got: {err}");
+    let err = result.expect_err("404 should be an error");
+    assert!(err.contains("No account found with username"), "got: {err}");
 }
 
 #[test]
-fn cancel_transfer_hits_cancel_endpoint() {
+fn cancel_transfer_posts_to_cancel_endpoint() {
     let _guard = env_lock().lock().unwrap();
 
-    // HYPOTHESIS: DELETE /me/asset-grants/{id}/transfer
+    // Captured: POST /asset-grant-transfers/{transfer_id}/cancel -> 200 {}
     let server = common::start_mock_server_full(Arc::new(|req: &common::CapturedRequest| {
-        assert_eq!(req.method, "DELETE");
-        assert_eq!(req.path, "/me/asset-grants/27473416/transfer");
-        (204, vec![], Vec::new())
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/asset-grant-transfers/2991955/cancel");
+        (
+            200,
+            vec![("Content-Type".to_string(), "application/json".to_string())],
+            b"{}".to_vec(),
+        )
     }));
 
     unsafe { std::env::set_var("CFXPM_API_BASE", &server.base_url); }
-    let result = api::cancel_transfer(&Client::new(), 27473416);
+    let result = api::cancel_transfer(&Client::new(), 2991955);
     unsafe { std::env::remove_var("CFXPM_API_BASE"); }
 
     result.expect("cancel should succeed");
 }
 
 #[test]
-fn cancel_transfer_surfaces_error_body_message() {
+fn cancel_transfer_surfaces_error_body() {
     let _guard = env_lock().lock().unwrap();
 
     let server = common::start_mock_server_full(Arc::new(|_req: &common::CapturedRequest| {
-        let body = serde_json::json!({ "message": "no pending transfer" });
+        let body = serde_json::json!({ "error": "grant transfer not found" });
         (
             404,
             vec![("Content-Type".to_string(), "application/json".to_string())],
@@ -285,7 +293,7 @@ fn cancel_transfer_surfaces_error_body_message() {
     unsafe { std::env::remove_var("CFXPM_API_BASE"); }
 
     let err = result.expect_err("404 should be an error");
-    assert!(err.contains("no pending transfer"), "got: {err}");
+    assert!(err.contains("grant transfer not found"), "got: {err}");
 }
 ```
 
@@ -296,17 +304,43 @@ Expected: FAIL to compile — `transfer_grant`/`cancel_transfer` not found in `a
 
 - [ ] **Step 3: Implement in `src/api.rs`**
 
+Add the pending-transfer field to `Grant` (after `updated_since_last_download`), plus its struct:
+
+```rust
+/// Present on a Grant while a transfer of it is pending (initiated but not
+/// yet confirmed/accepted); absent otherwise. `id` is the transfer's own ID
+/// -- that's what the cancel endpoint takes, NOT the grant_id.
+#[derive(Deserialize, Debug, Clone)]
+pub struct GrantTransfer {
+    pub id: i64,
+    #[serde(default)]
+    pub is_confirmed: bool,
+    #[serde(default)]
+    pub to_username: String,
+}
+```
+
+```rust
+    // inside pub struct Grant:
+    #[serde(default)]
+    pub grant_transfer: Option<GrantTransfer>,
+```
+
+(The `sample_grant` helper in the existing unit tests and any other struct literal constructions of `Grant` need `grant_transfer: None` added.)
+
+Then the calls:
+
 ```rust
 /// Read a 4xx/5xx response's body and pull out the portal's human-readable
-/// message ("message" or "error" JSON field), falling back to the raw body.
+/// message ("error" or "message" JSON field), falling back to the raw body.
 fn portal_error(resp: reqwest::blocking::Response) -> String {
     let status = resp.status();
     let body = resp.text().unwrap_or_default();
     let msg = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| {
-            v.get("message")
-                .or_else(|| v.get("error"))
+            v.get("error")
+                .or_else(|| v.get("message"))
                 .and_then(|m| m.as_str())
                 .map(str::to_string)
         })
@@ -318,13 +352,15 @@ fn portal_error(resp: reqwest::blocking::Response) -> String {
     }
 }
 
-/// Initiate transferring a granted asset to another portal user.
-/// HYPOTHESIS (replace with captured shape from Task 1):
-/// POST /v1/me/asset-grants/{grant_id}/transfer  {"recipient": "<username>"}
-pub fn transfer_grant(client: &Client, grant_id: i64, recipient: &str) -> Result<(), String> {
+/// Initiate transferring a granted asset to another portal user (by cfx.re
+/// username, matched case-insensitively by the portal). On success the
+/// portal emails the *sender* a confirmation link; the transfer only
+/// proceeds once that link is clicked, and stays cancellable until then.
+/// Captured: POST /v1/asset-grants/{grant_id}/transfer {"username": "..."}
+pub fn transfer_grant(client: &Client, grant_id: i64, username: &str) -> Result<(), String> {
     let resp = client
-        .post(format!("{}/me/asset-grants/{grant_id}/transfer", api_base()))
-        .json(&serde_json::json!({ "recipient": recipient }))
+        .post(format!("{}/asset-grants/{grant_id}/transfer", api_base()))
+        .json(&serde_json::json!({ "username": username }))
         .send()
         .map_err(|e| format!("Request failed: {e}"))?;
     if !resp.status().is_success() {
@@ -333,12 +369,12 @@ pub fn transfer_grant(client: &Client, grant_id: i64, recipient: &str) -> Result
     Ok(())
 }
 
-/// Cancel a pending (not yet accepted) transfer of a granted asset.
-/// HYPOTHESIS (replace with captured shape from Task 1):
-/// DELETE /v1/me/asset-grants/{grant_id}/transfer
-pub fn cancel_transfer(client: &Client, grant_id: i64) -> Result<(), String> {
+/// Cancel a pending transfer. Takes the transfer's own ID (from
+/// Grant::grant_transfer), not the grant ID.
+/// Captured: POST /v1/asset-grant-transfers/{transfer_id}/cancel
+pub fn cancel_transfer(client: &Client, transfer_id: i64) -> Result<(), String> {
     let resp = client
-        .delete(format!("{}/me/asset-grants/{grant_id}/transfer", api_base()))
+        .post(format!("{}/asset-grant-transfers/{transfer_id}/cancel", api_base()))
         .send()
         .map_err(|e| format!("Request failed: {e}"))?;
     if !resp.status().is_success() {
@@ -382,6 +418,7 @@ fn named_grant(id: i64, name: &str, transferable: bool) -> Grant {
         grant_id: id,
         transferable,
         updated_since_last_download: false,
+        grant_transfer: None,
         asset: Asset {
             id,
             author: "A".to_string(),
@@ -533,12 +570,18 @@ fn cmd_transfer(
     };
 
     if cancel {
-        let prompt = format!("Cancel the pending transfer of '{}'?", grant.asset.name);
+        let Some(transfer) = &grant.grant_transfer else {
+            return die(&format!("'{}' has no pending transfer to cancel.", grant.asset.name));
+        };
+        let prompt = format!(
+            "Cancel the pending transfer of '{}' to '{}'?",
+            grant.asset.name, transfer.to_username
+        );
         if !yes && !confirm(&prompt) {
             println!("Aborted.");
             return ExitCode::SUCCESS;
         }
-        return match api::cancel_transfer(client, grant.grant_id) {
+        return match api::cancel_transfer(client, transfer.id) {
             Ok(()) => {
                 println!("Transfer of '{}' cancelled.", grant.asset.name);
                 ExitCode::SUCCESS
@@ -551,8 +594,14 @@ fn cmd_transfer(
     if !grant.transferable {
         return die(&format!("'{}' is not transferable.", grant.asset.name));
     }
+    if let Some(transfer) = &grant.grant_transfer {
+        return die(&format!(
+            "'{}' already has a pending transfer to '{}'. Cancel it first with --cancel.",
+            grant.asset.name, transfer.to_username
+        ));
+    }
     let prompt = format!(
-        "Transfer '{}' (grant {}) to '{user}'? The recipient must accept it.",
+        "Transfer '{}' (grant {}) to '{user}'? Once completed, transfers are irreversible.",
         grant.asset.name, grant.grant_id
     );
     if !yes && !confirm(&prompt) {
@@ -562,8 +611,9 @@ fn cmd_transfer(
     match api::transfer_grant(client, grant.grant_id, user) {
         Ok(()) => {
             println!(
-                "Transfer of '{}' to '{user}' initiated -- it's pending until they accept. \
-Use 'cfxportal transfer \"{}\" --cancel' to cancel.",
+                "Transfer of '{}' to '{user}' initiated. The portal has emailed YOU a \
+confirmation link -- the transfer only proceeds once you click it. Until then it stays \
+pending; cancel any time with: cfxportal transfer \"{}\" --cancel",
                 grant.asset.name, grant.asset.name
             );
             ExitCode::SUCCESS
@@ -615,17 +665,18 @@ Verify on portal.cfx.re (or via `cargo run -- list`) that the asset is back to n
 In Usage, after the `download-all` examples:
 
 ```markdown
-# Transfer a granted asset to another user (they must accept it)
+# Transfer a granted asset to another user (you'll get a confirmation
+# email from the portal -- the transfer proceeds once you click its link)
 cfxportal transfer "vespucci" SomeUsername
 
-# Changed your mind before they accepted? Cancel it
+# Changed your mind? Cancel while it's still pending
 cfxportal transfer "vespucci" --cancel
 ```
 
 In Notes, replace the last bullet ("This tool only ever *reads* your assets...") with:
 
 ```markdown
-- Apart from `transfer`, this tool only ever *reads* your assets and downloads files you already own. `transfer` is the single command that changes anything on the portal — it always asks for confirmation first (skip with `--yes`), and a transfer stays cancellable until the recipient accepts it.
+- Apart from `transfer`, this tool only ever *reads* your assets and downloads files you already own. `transfer` is the single command that changes anything on the portal — it always asks for confirmation first (skip with `--yes`), and a pending transfer can be cancelled with `--cancel` right up until it completes. Completed transfers are irreversible.
 ```
 
 - [ ] **Step 3: Final full run**
