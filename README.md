@@ -25,9 +25,29 @@ and reuses it. Nothing is sent anywhere except to `portal.cfx.re` /
 1. Download the binary for your OS from the [latest release](https://github.com/VIRUXE/cfxportal/releases/latest).
 2. Log in to <https://portal.cfx.re> in Chrome (or another supported browser — see below).
 
+That's it for a normal desktop — commands read the browser session directly.
+If your machine has no usable browser (a headless Linux server, or Chrome's
+encrypted cookie store — see [below](#if-automatic-cookie-extraction-doesnt-work)),
+save a session once and every later command reuses it:
+
+```bash
+cfxportal login --cookie "cfx_session=...; other=..."   # saved to your config dir
+cfxportal list                                          # no flags needed anymore
+cfxportal logout                                        # forget it again
+```
+
 ## Usage
 
 ```bash
+# Save your session so later commands need no browser or --cookie.
+# With no options it extracts from your browser and caches it; on a
+# browserless machine, hand it the cookie (see the fallback section below).
+cfxportal login
+cfxportal login --cookie "cfx_session=...; other=..."
+
+# Forget the saved session
+cfxportal logout
+
 # Who am I logged in as?
 cfxportal whoami
 
@@ -73,24 +93,44 @@ Supported values: `chrome`, `edge`, `brave`, `firefox`, `opera`, `vivaldi`, `chr
 Some setups (locked cookie databases, unusual profiles, etc.) can prevent
 reading the cookie straight out of the browser — and headless Linux boxes
 have no browser to read from at all. In particular, **Chrome 127+ on Windows
-encrypts cookies with app-bound encryption**, which the extractor can only
-decrypt when run elevated (as admin) — without that you'll see a
-`decrypt_encrypted_value failed` error. As a fallback:
+encrypts cookies with app-bound encryption**: the per-profile cookie key is
+wrapped by Chrome's own elevation service and can only be unwrapped by Chrome
+itself, so this tool (like most third-party cookie readers) can't decrypt it
+and you'll see a `decrypt_encrypted_value failed` error. Running as
+administrator does **not** fix this — elevation alone doesn't unwrap the
+app-bound key. Your options:
 
-1. Open <https://portal.cfx.re> and log in.
-2. Open DevTools (F12) → **Network** tab, reload the page.
-3. Click any request to `portal-api.cfx.re`, find the **Cookie** request header, and copy its full value.
-4. Run any command with `--cookie`:
+- Log in to the portal in **Firefox** and pass `--browser firefox` — Firefox
+  has no app-bound encryption, so extraction works normally.
+- Or grab the cookie by hand and save it once:
 
-   ```bash
-   cfxportal --cookie "cfx_session=...; other=..." list
-   ```
+  1. Open <https://portal.cfx.re> and log in.
+  2. Open DevTools (F12) → **Network** tab, reload the page.
+  3. Click any request to `portal-api.cfx.re`, find the **Cookie** request header, and copy its full value.
+  4. Save it — validated first, then cached to your config dir for reuse:
+
+     ```bash
+     cfxportal login --cookie "cfx_session=...; other=..."
+     ```
+
+  From then on every command uses the saved session automatically. When it
+  eventually expires (`Not logged in`), repeat the `login` step with a fresh
+  cookie, or `cfxportal logout` to clear it.
 
 ### Persistent / headless setups
 
 Passing `--cookie` by hand every run gets old fast, especially on a
 headless server. Instead:
 
+- **Recommended: `cfxportal login --cookie "..."`.** It validates the cookie,
+  then saves it to your platform config directory — **not** the current
+  folder, so it follows your user account no matter where you run the tool
+  from:
+  - Windows: `%APPDATA%\cfxportal\session.cookie`
+  - Linux: `~/.config/cfxportal/session.cookie` (`$XDG_CONFIG_HOME`)
+  - macOS: `~/Library/Application Support/cfxportal/session.cookie`
+
+  Every later command reuses it with no flags; `cfxportal logout` deletes it.
 - Set the `CFXPORTAL_COOKIE` env var once, and every command picks it up
   automatically — no flag needed.
 - Or point `--cookie-file` (or the `CFXPORTAL_COOKIE_FILE` env var) at a
@@ -105,6 +145,25 @@ headless server. Instead:
 - Or simplest of all: just drop a `cookies.txt` next to wherever you run
   `cfxportal` from. If one's found in the current directory and no other
   cookie source was given, it's used automatically.
+
+When several are present, the cookie is resolved in this order: `--cookie` /
+`CFXPORTAL_COOKIE` → `--cookie-file` / `CFXPORTAL_COOKIE_FILE` / `./cookies.txt`
+→ the saved session from `login` → live browser extraction.
+
+## Scripting / JSON output
+
+Pass `--json` (global, works on any command) to get machine-readable output
+instead of human tables — handy for scripts and agents:
+
+```bash
+cfxportal whoami --json      # {"authenticated":true,"username":...,"email":...}
+cfxportal list --json        # the full array of granted assets
+cfxportal download x --json  # {"results":[{"asset":...,"path":"..."}]}
+```
+
+On success, JSON is written to **stdout**. On failure the error is written to
+**stderr** as `{"ok":false,"error":"..."}` and the process exits non-zero, so
+scripts can branch on the exit status and parse stdout only on success.
 
 ## Notes
 

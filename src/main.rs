@@ -5,13 +5,30 @@
 //! existing browser login session instead of any manual API key (the
 //! portal doesn't expose one). Works on both Windows and Linux.
 
-use cfxportal::{api, auth, download};
+use cfxportal::{api, auth, download, session};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use clap::{Parser, Subcommand};
 use comfy_table::{Cell, Color, Table};
+use serde::Serialize;
+
+/// Set once from --json at startup; read anywhere via `json_mode()`.
+static JSON_MODE: OnceLock<bool> = OnceLock::new();
+
+fn json_mode() -> bool {
+    *JSON_MODE.get().unwrap_or(&false)
+}
+
+/// Print a value as pretty JSON to stdout (used for --json success output).
+fn print_json<T: Serialize>(value: &T) {
+    match serde_json::to_string_pretty(value) {
+        Ok(s) => println!("{s}"),
+        Err(e) => eprintln!("Error: could not serialize output as JSON: {e}"),
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -39,12 +56,33 @@ struct Cli {
     #[arg(long, global = true, env = "CFXPORTAL_COOKIE_FILE")]
     cookie_file: Option<PathBuf>,
 
+    /// Read the cookie from standard input instead of a flag. Keeps the cookie
+    /// out of shell history and the process list -- mainly for `login`, e.g.
+    /// `printf '%s' "$COOKIE" | cfxportal login --cookie-stdin`.
+    #[arg(long, global = true)]
+    cookie_stdin: bool,
+
+    /// Emit machine-readable JSON instead of human-formatted tables/text.
+    /// On success, JSON goes to stdout; errors stay on stderr and the exit
+    /// code is non-zero, so scripts can branch on the exit status.
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Save your session for reuse, so later commands need no browser or --cookie.
+    ///
+    /// With no options it extracts from your browser (like every other command)
+    /// and caches the result. On a machine with no usable browser (headless
+    /// Linux, or Chrome's encrypted cookie store), pass the cookie yourself:
+    ///   cfxportal login --cookie "<paste the 'Cookie' request header here>"
+    Login,
+    /// Forget the saved session (deletes the cached cookie file).
+    Logout,
     /// Show which Cfx Portal account is currently authenticated.
     Whoami,
     /// List all granted (purchased/received) assets.
@@ -92,30 +130,136 @@ enum Commands {
 }
 
 fn die(msg: &str) -> ExitCode {
-    eprintln!("Error: {msg}");
+    if json_mode() {
+        let obj = serde_json::json!({ "ok": false, "error": msg });
+        eprintln!("{}", serde_json::to_string(&obj).unwrap_or_else(|_| "{\"ok\":false}".to_string()));
+    } else {
+        eprintln!("Error: {msg}");
+    }
     ExitCode::FAILURE
+}
+
+/// Where a resolved cookie came from, so we know how to describe it and
+/// whether it's worth re-saving.
+enum CookieSource {
+    /// From --cookie / --cookie-file / their env vars / a ./cookies.txt.
+    Provided,
+    /// Loaded from the previously saved session file.
+    Saved,
+    /// Freshly lifted from a logged-in browser.
+    Browser,
+}
+
+/// Resolve a cookie in priority order:
+///   1. an explicitly provided cookie (--cookie / --cookie-file / env / ./cookies.txt)
+///   2. the saved session (only when `include_saved`)
+///   3. auto-extraction from the browser
+///
+/// `login` passes `include_saved = false` so it always establishes a fresh
+/// cookie rather than re-saving whatever is already cached.
+fn resolve_cookie(cli: &Cli, include_saved: bool) -> Result<(String, CookieSource), String> {
+    if cli.cookie_stdin {
+        return Ok((auth::read_cookie_stdin()?, CookieSource::Provided));
+    }
+    if let Some(c) = cli.cookie.clone() {
+        return Ok((c, CookieSource::Provided));
+    }
+
+    let cookie_file = cli.cookie_file.clone().or_else(|| {
+        let default = PathBuf::from("cookies.txt");
+        default.is_file().then_some(default)
+    });
+    if let Some(path) = cookie_file {
+        return Ok((auth::read_cookie_file(&path)?, CookieSource::Provided));
+    }
+
+    if include_saved
+        && let Some(c) = session::load()
+    {
+        return Ok((c, CookieSource::Saved));
+    }
+
+    Ok((auth::extract_cookie_header(&cli.browser)?, CookieSource::Browser))
+}
+
+fn cmd_login(cli: &Cli) -> ExitCode {
+    let (cookie, source) = match resolve_cookie(cli, false) {
+        Ok(v) => v,
+        Err(e) => return die(&e),
+    };
+    let client = match auth::build_client(&cookie) {
+        Ok(c) => c,
+        Err(e) => return die(&e),
+    };
+    // Validate before persisting so we never cache a dud cookie.
+    let me = match auth::whoami(&client) {
+        Ok(me) => me,
+        Err(e) => return die(&e),
+    };
+    let path = match session::save(&cookie) {
+        Ok(p) => p,
+        Err(e) => return die(&e),
+    };
+
+    if json_mode() {
+        print_json(&serde_json::json!({
+            "ok": true,
+            "authenticated": true,
+            "username": me.username,
+            "email": me.email,
+            "session_path": path.display().to_string(),
+        }));
+        return ExitCode::SUCCESS;
+    }
+
+    let via = match source {
+        CookieSource::Browser => format!(" (extracted from {})", cli.browser),
+        CookieSource::Provided => " (from the cookie you provided)".to_string(),
+        CookieSource::Saved => String::new(),
+    };
+    println!("Logged in as {} ({}){via}.", me.username, me.email);
+    println!(
+        "Session saved to {}.\nEvery command now reuses it automatically -- no browser or \
+--cookie needed. Run `cfxportal logout` to forget it.",
+        path.display()
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_logout() -> ExitCode {
+    match session::clear() {
+        Ok(removed) => {
+            if json_mode() {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "removed": removed.as_ref().map(|p| p.display().to_string()),
+                }));
+            } else if let Some(p) = removed {
+                println!("Logged out -- removed saved session at {}.", p.display());
+            } else {
+                println!("No saved session to remove.");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => die(&e),
+    }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    JSON_MODE.set(cli.json).ok();
 
-    let default_cookie_file = PathBuf::from("cookies.txt");
-    let cookie_file = cli.cookie_file.clone().or_else(|| {
-        default_cookie_file.is_file().then_some(default_cookie_file)
-    });
+    match cli.command {
+        Commands::Login => return cmd_login(&cli),
+        Commands::Logout => return cmd_logout(),
+        _ => {}
+    }
 
-    let cookie = match cli.cookie.clone() {
-        Some(c) => Some(c),
-        None => match cookie_file {
-            Some(path) => match auth::read_cookie_file(&path) {
-                Ok(c) => Some(c),
-                Err(e) => return die(&e),
-            },
-            None => None,
-        },
+    let (cookie, _source) = match resolve_cookie(&cli, true) {
+        Ok(v) => v,
+        Err(e) => return die(&e),
     };
-
-    let client = match auth::build_client(&cli.browser, cookie) {
+    let client = match auth::build_client(&cookie) {
         Ok(c) => c,
         Err(e) => return die(&e),
     };
@@ -125,8 +269,18 @@ fn main() -> ExitCode {
     };
 
     match cli.command {
+        Commands::Login | Commands::Logout => unreachable!("handled above"),
         Commands::Whoami => {
-            println!("Logged in as {} ({})", me.username, me.email);
+            if json_mode() {
+                print_json(&serde_json::json!({
+                    "authenticated": true,
+                    "id": me.id,
+                    "username": me.username,
+                    "email": me.email,
+                }));
+            } else {
+                println!("Logged in as {} ({})", me.username, me.email);
+            }
             ExitCode::SUCCESS
         }
         Commands::List { search } => cmd_list(&client, &search),
@@ -150,6 +304,11 @@ fn cmd_list(client: &reqwest::blocking::Client, search: &str) -> ExitCode {
         Ok(g) => g,
         Err(e) => return die(&e),
     };
+
+    if json_mode() {
+        print_json(&grants);
+        return ExitCode::SUCCESS;
+    }
 
     let mut table = Table::new();
     table.set_header(vec!["Grant ID", "Asset", "Creator", "Received", "Updated", "Status"]);
@@ -182,6 +341,11 @@ fn cmd_created(client: &reqwest::blocking::Client, search: &str) -> ExitCode {
         Ok(i) => i,
         Err(e) => return die(&e),
     };
+
+    if json_mode() {
+        print_json(&items);
+        return ExitCode::SUCCESS;
+    }
 
     if items.is_empty() {
         println!("No created assets found on this account.");
@@ -290,21 +454,68 @@ pending; cancel any time with: cfxportal transfer \"{}\" --cancel",
     }
 }
 
-fn download_grant(client: &reqwest::blocking::Client, grant: &api::Grant, out_dir: &std::path::Path) {
-    let Some(version) = grant.primary_version() else {
-        println!("No downloadable build for '{}', skipping.", grant.asset.name);
-        return;
-    };
-    if version.packs.is_empty() {
-        println!("No downloadable build for '{}', skipping.", grant.asset.name);
-        return;
+/// The outcome of trying to download one pack (build) of one asset. One
+/// asset can yield several of these (e.g. separate GTA5 and RDR3 builds).
+#[derive(Serialize)]
+struct DownloadResult {
+    asset: String,
+    grant_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<String>,
+}
+
+impl DownloadResult {
+    fn base(grant: &api::Grant, game: Option<String>) -> Self {
+        DownloadResult {
+            asset: grant.asset.name.clone(),
+            grant_id: grant.grant_id,
+            game,
+            path: None,
+            error: None,
+            skipped: None,
+        }
     }
+}
+
+fn download_grant(
+    client: &reqwest::blocking::Client,
+    grant: &api::Grant,
+    out_dir: &std::path::Path,
+) -> Vec<DownloadResult> {
+    let human = !json_mode();
+    let mut results = Vec::new();
+
+    let version = match grant.primary_version() {
+        Some(v) if !v.packs.is_empty() => v,
+        _ => {
+            if human {
+                println!("No downloadable build for '{}', skipping.", grant.asset.name);
+            }
+            let mut r = DownloadResult::base(grant, None);
+            r.skipped = Some("no downloadable build".to_string());
+            results.push(r);
+            return results;
+        }
+    };
 
     for pack in &version.packs {
+        let game = (!pack.game.is_empty()).then(|| pack.game.clone());
+
         let url = match api::get_download_url(client, grant.grant_id, version.id, pack.id) {
             Ok(u) => u,
             Err(e) => {
-                println!("Could not get a download link for '{}': {e}", grant.asset.name);
+                if human {
+                    println!("Could not get a download link for '{}': {e}", grant.asset.name);
+                }
+                let mut r = DownloadResult::base(grant, game);
+                r.error = Some(e);
+                results.push(r);
                 continue;
             }
         };
@@ -316,11 +527,24 @@ fn download_grant(client: &reqwest::blocking::Client, grant: &api::Grant, out_di
         };
         let fallback_name = format!("{}{}.zip", grant.asset.name, suffix);
 
+        let mut r = DownloadResult::base(grant, game);
         match download::download_file(client, &url, out_dir, &fallback_name) {
-            Ok(dest) => println!("Saved {}", dest.display()),
-            Err(e) => println!("Failed to save '{}': {e}", grant.asset.name),
+            Ok(dest) => {
+                if human {
+                    println!("Saved {}", dest.display());
+                }
+                r.path = Some(dest.display().to_string());
+            }
+            Err(e) => {
+                if human {
+                    println!("Failed to save '{}': {e}", grant.asset.name);
+                }
+                r.error = Some(e);
+            }
         }
+        results.push(r);
     }
+    results
 }
 
 fn cmd_download(client: &reqwest::blocking::Client, query: &str, out: &std::path::Path) -> ExitCode {
@@ -345,15 +569,19 @@ fn cmd_download(client: &reqwest::blocking::Client, query: &str, out: &std::path
     if matches.is_empty() {
         return die(&format!("No granted asset matches '{query}'."));
     }
-    if matches.len() > 1 {
+    if matches.len() > 1 && !json_mode() {
         println!("{} assets match '{query}':", matches.len());
         for m in &matches {
             println!("  - {} (grant {})", m.asset.name, m.grant_id);
         }
     }
 
+    let mut results = Vec::new();
     for grant in matches {
-        download_grant(client, grant, out);
+        results.extend(download_grant(client, grant, out));
+    }
+    if json_mode() {
+        print_json(&serde_json::json!({ "results": results }));
     }
     ExitCode::SUCCESS
 }
@@ -367,19 +595,36 @@ fn cmd_download_all(
         Ok(g) => g,
         Err(e) => return die(&e),
     };
-    println!("Found {} granted asset(s). Saving to {}.", grants.len(), out.display());
+    if !json_mode() {
+        println!("Found {} granted asset(s). Saving to {}.", grants.len(), out.display());
+    }
 
+    let mut results = Vec::new();
     let (mut ok, mut skipped) = (0u32, 0u32);
     for grant in &grants {
         if skip_disabled && grant.asset.is_disabled {
-            println!("Skipping disabled asset: {}", grant.asset.name);
+            if !json_mode() {
+                println!("Skipping disabled asset: {}", grant.asset.name);
+            }
+            let mut r = DownloadResult::base(grant, None);
+            r.skipped = Some("disabled".to_string());
+            results.push(r);
             skipped += 1;
             continue;
         }
-        download_grant(client, grant, out);
+        results.extend(download_grant(client, grant, out));
         ok += 1;
     }
 
-    println!("Done. {ok} processed, {skipped} skipped.");
+    if json_mode() {
+        print_json(&serde_json::json!({
+            "results": results,
+            "processed": ok,
+            "skipped": skipped,
+            "out": out.display().to_string(),
+        }));
+    } else {
+        println!("Done. {ok} processed, {skipped} skipped.");
+    }
     ExitCode::SUCCESS
 }

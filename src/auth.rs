@@ -9,7 +9,7 @@
 
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, COOKIE, USER_AGENT};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const ME_URL: &str = "https://portal-api.cfx.re/v1/me";
 
@@ -21,15 +21,35 @@ pub const SUPPORTED_BROWSERS: &[&str] = &[
     "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "chromium", "librewolf",
 ];
 
-#[derive(Deserialize, Debug, Clone)]
-#[allow(dead_code)] // id kept for API completeness
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Me {
     pub id: i64,
     pub username: String,
     pub email: String,
 }
 
-fn extract_cookie_header(browser: &str) -> Result<String, String> {
+/// Read a cookie from standard input, for `login --cookie-stdin`. This keeps
+/// the (credential) cookie out of shell history and the process argument
+/// list, unlike passing it via `--cookie`.
+pub fn read_cookie_stdin() -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = String::new();
+    std::io::stdin()
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("Could not read cookie from stdin: {e}"))?;
+    let trimmed = buf.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("No cookie was provided on stdin.".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Lift the portal session cookie straight out of a logged-in browser.
+///
+/// This can fail on recent Chrome builds, whose cookie store uses app-bound
+/// encryption that third-party tools can't read (`decrypt_encrypted_value
+/// failed`); in that case fall back to `login --cookie` / `--cookie-file`.
+pub fn extract_cookie_header(browser: &str) -> Result<String, String> {
     let domains = Some(vec![COOKIE_DOMAIN.to_string()]);
     let browser_lower = browser.to_lowercase();
 
@@ -55,10 +75,15 @@ fn extract_cookie_header(browser: &str) -> Result<String, String> {
 This usually means either:\n\
   - you're not logged in to https://portal.cfx.re in that browser, or\n\
   - the browser's cookie database is locked (fully close the browser and try again), or\n\
+  - recent Chrome versions encrypt their cookies (app-bound encryption) in a way \
+this tool can't read -- pass --browser firefox if you're logged in there, or use the \
+manual cookie below, or\n\
   - you use a different browser -- pass --browser edge / --browser firefox / etc.\n\n\
-As a fallback, open portal.cfx.re, open devtools > Network, reload, click any \
-portal-api.cfx.re request, copy the 'Cookie' request header, and pass it with \
---cookie \"<paste here>\"."
+Manual fallback (works everywhere, including headless Linux): open portal.cfx.re, \
+open devtools > Network, reload, click any portal-api.cfx.re request, copy the \
+'Cookie' request header, then save it once with:\n\
+      cfxportal login --cookie \"<paste here>\"\n\
+After that every command reuses it automatically -- no browser or flags needed."
         )
     })?;
 
@@ -117,17 +142,14 @@ pub fn read_cookie_file(path: &std::path::Path) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-/// Build an authenticated blocking HTTP client for portal-api.cfx.re.
-pub fn build_client(browser: &str, manual_cookie: Option<String>) -> Result<Client, String> {
-    let cookie_header = match manual_cookie {
-        Some(c) => c,
-        None => extract_cookie_header(browser)?,
-    };
-
+/// Build an authenticated blocking HTTP client for portal-api.cfx.re from an
+/// already-resolved cookie header. Cookie resolution (browser extraction,
+/// saved session, manual value) is the caller's job.
+pub fn build_client(cookie_header: &str) -> Result<Client, String> {
     let mut headers = HeaderMap::new();
     headers.insert(
         COOKIE,
-        HeaderValue::from_str(&cookie_header).map_err(|e| format!("Invalid cookie value: {e}"))?,
+        HeaderValue::from_str(cookie_header).map_err(|e| format!("Invalid cookie value: {e}"))?,
     );
     headers.insert(
         USER_AGENT,
@@ -152,8 +174,9 @@ pub fn whoami(client: &Client) -> Result<Me, String> {
     if status.as_u16() == 401 || status.as_u16() == 403 {
         return Err(format!(
             "Not logged in ({status} from {ME_URL}). Log in to https://portal.cfx.re in your \
-browser and try again, or check that --browser points at the browser you're actually \
-logged in with."
+browser and try again, check that --browser points at the browser you're actually logged \
+in with, or -- if you saved a cookie earlier -- it may have expired; refresh it with \
+`cfxportal login --cookie \"<new cookie>\"`."
         ));
     }
     let resp = resp

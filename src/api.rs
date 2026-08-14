@@ -8,7 +8,7 @@
 //! compare).
 
 use reqwest::blocking::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 const API_BASE: &str = "https://portal-api.cfx.re/v1";
 
@@ -18,14 +18,14 @@ fn api_base() -> String {
     std::env::var("CFXPM_API_BASE").unwrap_or_else(|_| API_BASE.to_string())
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Pack {
     pub id: i64,
     #[serde(default)]
     pub game: String,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct AssetVersion {
     pub id: i64,
     #[serde(default)]
@@ -34,7 +34,7 @@ pub struct AssetVersion {
     pub packs: Vec<Pack>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[allow(dead_code)] // id/state kept for API completeness even where the CLI doesn't render them yet
 pub struct Asset {
     pub id: i64,
@@ -52,7 +52,7 @@ pub struct Asset {
 /// Present on a Grant while a transfer of it is pending (initiated but not
 /// yet confirmed/accepted); absent otherwise. `id` is the transfer's own ID
 /// -- that's what the cancel endpoint takes, NOT the grant_id.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct GrantTransfer {
     pub id: i64,
     #[serde(default)]
@@ -62,7 +62,7 @@ pub struct GrantTransfer {
     pub to_username: String,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Grant {
     pub grant_id: i64,
     #[serde(default)]
