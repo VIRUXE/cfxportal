@@ -44,11 +44,6 @@ struct Cli {
     #[arg(long, global = true, default_value = "chrome")]
     browser: String,
 
-    /// Paste a raw 'Cookie' request header instead of auto-extracting from a browser.
-    /// Can also be set via the CFXPORTAL_COOKIE env var for a permanent, non-interactive setup.
-    #[arg(long, global = true, env = "CFXPORTAL_COOKIE")]
-    cookie: Option<String>,
-
     /// Read the cookie from a file instead: either a raw 'Cookie' header, or a
     /// Netscape-format cookies.txt export. Useful on headless Linux where there's
     /// no browser to extract a session from directly.
@@ -74,13 +69,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Save your session for reuse, so later commands need no browser or --cookie.
+    /// Save your session for reuse, so later commands need no cookie argument.
     ///
-    /// With no options it extracts from your browser (like every other command)
+    /// With no argument it extracts from your browser (like every other command)
     /// and caches the result. On a machine with no usable browser (headless
-    /// Linux, or Chrome's encrypted cookie store), pass the cookie yourself:
-    ///   cfxportal login --cookie "<paste the 'Cookie' request header here>"
-    Login,
+    /// Linux, or Chrome's encrypted cookie store), paste the cookie as the
+    /// argument. Easiest grab: portal.cfx.re → DevTools → Network → click the
+    /// `me` request (`GET /v1/me`) → copy the Cookie header, then:
+    ///   cfxportal login "<paste the Cookie request header here>"
+    Login {
+        /// Raw `Cookie` request header from portal.cfx.re (quote it).
+        #[arg(value_name = "COOKIE")]
+        cookie: Option<String>,
+    },
     /// Forget the saved session (deletes the cached cookie file).
     Logout,
     /// Show which Cfx Portal account is currently authenticated.
@@ -142,7 +143,7 @@ fn die(msg: &str) -> ExitCode {
 /// Where a resolved cookie came from, so we know how to describe it and
 /// whether it's worth re-saving.
 enum CookieSource {
-    /// From --cookie / --cookie-file / their env vars / a ./cookies.txt.
+    /// From `login <cookie>` / --cookie-file / stdin / a ./cookies.txt.
     Provided,
     /// Loaded from the previously saved session file.
     Saved,
@@ -151,17 +152,21 @@ enum CookieSource {
 }
 
 /// Resolve a cookie in priority order:
-///   1. an explicitly provided cookie (--cookie / --cookie-file / env / ./cookies.txt)
+///   1. an explicitly provided cookie (`login <cookie>` / --cookie-file / stdin / ./cookies.txt)
 ///   2. the saved session (only when `include_saved`)
 ///   3. auto-extraction from the browser
 ///
 /// `login` passes `include_saved = false` so it always establishes a fresh
 /// cookie rather than re-saving whatever is already cached.
-fn resolve_cookie(cli: &Cli, include_saved: bool) -> Result<(String, CookieSource), String> {
+fn resolve_cookie(
+    cli: &Cli,
+    include_saved: bool,
+    positional: Option<String>,
+) -> Result<(String, CookieSource), String> {
     if cli.cookie_stdin {
         return Ok((auth::read_cookie_stdin()?, CookieSource::Provided));
     }
-    if let Some(c) = cli.cookie.clone() {
+    if let Some(c) = positional {
         return Ok((c, CookieSource::Provided));
     }
 
@@ -182,8 +187,8 @@ fn resolve_cookie(cli: &Cli, include_saved: bool) -> Result<(String, CookieSourc
     Ok((auth::extract_cookie_header(&cli.browser)?, CookieSource::Browser))
 }
 
-fn cmd_login(cli: &Cli) -> ExitCode {
-    let (cookie, source) = match resolve_cookie(cli, false) {
+fn cmd_login(cli: &Cli, positional_cookie: Option<String>) -> ExitCode {
+    let (cookie, source) = match resolve_cookie(cli, false, positional_cookie) {
         Ok(v) => v,
         Err(e) => return die(&e),
     };
@@ -219,8 +224,8 @@ fn cmd_login(cli: &Cli) -> ExitCode {
     };
     println!("Logged in as {} ({}){via}.", me.username, me.email);
     println!(
-        "Session saved to {}.\nEvery command now reuses it automatically -- no browser or \
---cookie needed. Run `cfxportal logout` to forget it.",
+        "Session saved to {}.\nEvery command now reuses it automatically -- no cookie \
+argument needed. Run `cfxportal logout` to forget it.",
         path.display()
     );
     ExitCode::SUCCESS
@@ -249,13 +254,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     JSON_MODE.set(cli.json).ok();
 
-    match cli.command {
-        Commands::Login => return cmd_login(&cli),
+    match &cli.command {
+        Commands::Login { cookie } => return cmd_login(&cli, cookie.clone()),
         Commands::Logout => return cmd_logout(),
         _ => {}
     }
 
-    let (cookie, _source) = match resolve_cookie(&cli, true) {
+    let (cookie, _source) = match resolve_cookie(&cli, true, None) {
         Ok(v) => v,
         Err(e) => return die(&e),
     };
@@ -269,7 +274,7 @@ fn main() -> ExitCode {
     };
 
     match cli.command {
-        Commands::Login | Commands::Logout => unreachable!("handled above"),
+        Commands::Login { .. } | Commands::Logout => unreachable!("handled above"),
         Commands::Whoami => {
             if json_mode() {
                 print_json(&serde_json::json!({

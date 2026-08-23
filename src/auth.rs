@@ -30,7 +30,7 @@ pub struct Me {
 
 /// Read a cookie from standard input, for `login --cookie-stdin`. This keeps
 /// the (credential) cookie out of shell history and the process argument
-/// list, unlike passing it via `--cookie`.
+/// list, unlike passing it as `login "<cookie>"`.
 pub fn read_cookie_stdin() -> Result<String, String> {
     use std::io::Read;
     let mut buf = String::new();
@@ -48,7 +48,7 @@ pub fn read_cookie_stdin() -> Result<String, String> {
 ///
 /// This can fail on recent Chrome builds, whose cookie store uses app-bound
 /// encryption that third-party tools can't read (`decrypt_encrypted_value
-/// failed`); in that case fall back to `login --cookie` / `--cookie-file`.
+/// failed`); in that case fall back to `login "<cookie>"` / `--cookie-file`.
 pub fn extract_cookie_header(browser: &str) -> Result<String, String> {
     let domains = Some(vec![COOKIE_DOMAIN.to_string()]);
     let browser_lower = browser.to_lowercase();
@@ -80,9 +80,10 @@ this tool can't read -- pass --browser firefox if you're logged in there, or use
 manual cookie below, or\n\
   - you use a different browser -- pass --browser edge / --browser firefox / etc.\n\n\
 Manual fallback (works everywhere, including headless Linux): open portal.cfx.re, \
-open devtools > Network, reload, click any portal-api.cfx.re request, copy the \
-'Cookie' request header, then save it once with:\n\
-      cfxportal login --cookie \"<paste here>\"\n\
+open DevTools (F12) > Network, reload, click the `me` request \
+(filter the list for `me` — it's GET portal-api.cfx.re/v1/me), copy the \
+`Cookie` request header, then save it once with:\n\
+      cfxportal login \"<paste here>\"\n\
 After that every command reuses it automatically -- no browser or flags needed."
         )
     })?;
@@ -97,7 +98,7 @@ After that every command reuses it automatically -- no browser or flags needed."
     if relevant.is_empty() {
         return Err(format!(
             "No cfx.re cookies found in {browser}. Log in to https://portal.cfx.re in that \
-browser first, or use --cookie to paste one manually."
+browser first, or paste the cookie with `cfxportal login \"<cookie>\"`."
         ));
     }
 
@@ -176,7 +177,7 @@ pub fn whoami(client: &Client) -> Result<Me, String> {
             "Not logged in ({status} from {ME_URL}). Log in to https://portal.cfx.re in your \
 browser and try again, check that --browser points at the browser you're actually logged \
 in with, or -- if you saved a cookie earlier -- it may have expired; refresh it with \
-`cfxportal login --cookie \"<new cookie>\"`."
+`cfxportal login \"<new cookie>\"`."
         ));
     }
     let resp = resp

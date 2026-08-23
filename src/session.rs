@@ -3,7 +3,7 @@
 //! Extracting a cookie from a browser doesn't work everywhere -- headless
 //! Linux boxes have no browser at all, and recent Chrome builds encrypt
 //! their cookie store in a way third-party tools can't read. For those
-//! cases the cookie is supplied once (via `login --cookie ...`) and cached
+//! cases the cookie is supplied once (via `login "<cookie>"`) and cached
 //! here, in the user's config directory, so every later command reuses it
 //! without any flags.
 //!
@@ -34,8 +34,7 @@ pub fn load() -> Option<String> {
 /// Save a cookie for reuse by later commands. Returns the path written to.
 pub fn save(cookie: &str) -> Result<PathBuf, String> {
     let p = path().ok_or_else(|| {
-        "Could not determine a config directory to save the session in. \
-Set CFXPORTAL_COOKIE instead, or pass --cookie on each call."
+        "Could not determine a config directory to save the session in."
             .to_string()
     })?;
 

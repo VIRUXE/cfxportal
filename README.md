@@ -31,7 +31,7 @@ encrypted cookie store — see [below](#if-automatic-cookie-extraction-doesnt-wo
 save a session once and every later command reuses it:
 
 ```bash
-cfxportal login --cookie "cfx_session=...; other=..."   # saved to your config dir
+cfxportal login "cfx_session=...; other=..."   # saved to your config dir
 cfxportal list                                          # no flags needed anymore
 cfxportal logout                                        # forget it again
 ```
@@ -39,11 +39,11 @@ cfxportal logout                                        # forget it again
 ## Usage
 
 ```bash
-# Save your session so later commands need no browser or --cookie.
-# With no options it extracts from your browser and caches it; on a
-# browserless machine, hand it the cookie (see the fallback section below).
+# Save your session so later commands need no cookie argument.
+# With no argument it extracts from your browser and caches it; on a
+# browserless machine, hand it the cookie (see below).
 cfxportal login
-cfxportal login --cookie "cfx_session=...; other=..."
+cfxportal login "cfx_session=...; other=..."
 
 # Forget the saved session
 cfxportal logout
@@ -106,11 +106,11 @@ app-bound key. Your options:
 
   1. Open <https://portal.cfx.re> and log in.
   2. Open DevTools (F12) → **Network** tab, reload the page.
-  3. Click any request to `portal-api.cfx.re`, find the **Cookie** request header, and copy its full value.
+  3. Click the **`me`** request in the list (easiest: filter for `me` — it's `GET portal-api.cfx.re/v1/me`), copy the full **Cookie** request header.
   4. Save it — validated first, then cached to your config dir for reuse:
 
      ```bash
-     cfxportal login --cookie "cfx_session=...; other=..."
+     cfxportal login "cfx_session=...; other=..."
      ```
 
   From then on every command uses the saved session automatically. When it
@@ -119,10 +119,10 @@ app-bound key. Your options:
 
 ### Persistent / headless setups
 
-Passing `--cookie` by hand every run gets old fast, especially on a
+Pasting the cookie on every command gets old fast, especially on a
 headless server. Instead:
 
-- **Recommended: `cfxportal login --cookie "..."`.** It validates the cookie,
+- **Recommended: `cfxportal login "..."`.** It validates the cookie,
   then saves it to your platform config directory — **not** the current
   folder, so it follows your user account no matter where you run the tool
   from:
@@ -131,8 +131,6 @@ headless server. Instead:
   - macOS: `~/Library/Application Support/cfxportal/session.cookie`
 
   Every later command reuses it with no flags; `cfxportal logout` deletes it.
-- Set the `CFXPORTAL_COOKIE` env var once, and every command picks it up
-  automatically — no flag needed.
 - Or point `--cookie-file` (or the `CFXPORTAL_COOKIE_FILE` env var) at a
   file containing either a raw `Cookie` header, or a Netscape-format
   `cookies.txt` export (e.g. from a "cookies.txt" browser extension) —
@@ -146,8 +144,8 @@ headless server. Instead:
   `cfxportal` from. If one's found in the current directory and no other
   cookie source was given, it's used automatically.
 
-When several are present, the cookie is resolved in this order: `--cookie` /
-`CFXPORTAL_COOKIE` → `--cookie-file` / `CFXPORTAL_COOKIE_FILE` / `./cookies.txt`
+When several are present, the cookie is resolved in this order:
+`login "<cookie>"` → `--cookie-file` / `CFXPORTAL_COOKIE_FILE` / `./cookies.txt`
 → the saved session from `login` → live browser extraction.
 
 ## Scripting / JSON output
